@@ -15,7 +15,7 @@
 #define LZ4_ACCELERATION_MIN      1
 #define LZ4_ACCELERATION_MAX      16
 
-#pragma pack(push, 1);
+#pragma pack(push, 1)
 typedef struct {
   uint64_t uncompressed_size;
   uint64_t compressed_size;
@@ -25,7 +25,7 @@ typedef struct {
   uint32_t ndim;
   uint32_t dtype;
 } CacheHeader;
-#pragma pack(pop);
+#pragma pack(pop)
 
 static PyArrayObject* ensure_contiguous(PyObject* obj) {
   if (!PyArray_Check(obj)) {
@@ -52,7 +52,9 @@ static int write_cache_file(const char* path, const CacheHeader* header, const v
     return -1;
   }
   
-  if (setvbuf(f, NULL, _IOFBF, 1 << 20) != 0) {};
+  if (setvbuf(f, NULL, _IOFBF, 1 << 20) != 0) {
+    PyErr_WarnEx(PyExc_RuntimeWarning, "Failed to set buffer for file, continuing", 1);
+  };
 
   if (fwrite(header, sizeof(CacheHeader), 1, f) != 1) {
     PyErr_SetString(PyExc_IOError, "Failed to write header");
@@ -95,7 +97,9 @@ static int read_cache_file(const char* path, CacheHeader* header, void** compres
     return -1;
   }
 
-  if (setvbuf(f, NULL, _IOFBF, 1 << 20) != 0) {};
+  if (setvbuf(f, NULL, _IOFBF, 1 << 20) != 0) {
+    PyErr_WarnEx(PyExc_RuntimeWarning, "Failed to set buffer for file, continuing", 1);
+  };
 
   if (fread(header, sizeof(CacheHeader), 1, f) != 1) {
     PyErr_SetString(PyExc_IOError, "Failed to read header");
@@ -141,81 +145,119 @@ static int read_cache_file(const char* path, CacheHeader* header, void** compres
 }
 
 static PyObject* shape_to_tuple(const CacheHeader* header) {
-    PyObject* shape_tuple = PyTuple_New(header->ndim);
-    if (!shape_tuple) return NULL;
-    
-    for (uint32_t i = 0; i < header->ndim; ++i) {
-        PyObject* item = PyLong_FromUnsignedLongLong(header->shape[i]);
-        if (!item) {
-            Py_DECREF(shape_tuple);
-            return NULL;
-        }
-        PyTuple_SetItem(shape_tuple, i, item);
-    }
-    return shape_tuple;
+  PyObject* shape_tuple = PyTuple_New(header->ndim);
+  if (!shape_tuple) return NULL;
+  
+  for (uint32_t i = 0; i < header->ndim; ++i) {
+      PyObject* item = PyLong_FromUnsignedLongLong(header->shape[i]);
+      if (!item) {
+          Py_DECREF(shape_tuple);
+          return NULL;
+      }
+      PyTuple_SetItem(shape_tuple, i, item);
+  }
+  return shape_tuple;
 }
 
-static PyArrayObject* create_array_from_header(const CacheHeader* header, void* data) {
-    PyArray_Descr* descr = PyArray_DescrFromType((int)header->dtype);
-    if (!descr) {
-        PyErr_SetString(PyExc_RuntimeError, "Unsupported dtype");
-        return NULL;
-    }
-    
-    npy_intp dims[MAX_DIMS];
-    for (int i = 0; i < (int)header->ndim; ++i) {
-        dims[i] = (npy_intp)header->shape[i];
-    }
-    
-    PyArrayObject* arr = (PyArrayObject*)PyArray_NewFromDescr(
-        &PyArray_Type,
-        descr,
-        (int)header->ndim,
-        dims,
-        NULL,
-        data,
-        NPY_ARRAY_OWNDATA,
-        NULL
-    );
-    
-    if (!arr) {
-        PyErr_SetString(PyExc_RuntimeError, "Failed to create NumPy array");
-    }
-    return arr;
+static PyArrayObject* create_array_from_header(const CacheHeader* header, PyArray_Descr* descr, void* data, int empty) {
+  if (!descr) {
+    PyErr_SetString(PyExc_RuntimeError, "Invalid descriptor");
+    return NULL;
+  }
+
+  npy_intp dims[MAX_DIMS];
+  for (uint32_t i = 0; i < header->ndim; ++i) {
+    dims[i] = (npy_intp)header->shape[i];
+  }
+
+  void* array_data = empty ? NULL : data;
+
+  PyArrayObject* arr = (PyArrayObject*)PyArray_NewFromDescr(
+    &PyArray_Type,
+    descr,
+    (int)header->ndim,
+    dims,
+    NULL,
+    array_data,
+    NPY_ARRAY_OWNDATA,
+    NULL
+  );
+
+  if (!arr) {
+    PyErr_SetString(PyExc_RuntimeError, "Failed to create NumPy array");
+  }
+  return arr;
 }
 
-static int validate_header_size(const CacheHeader* header) {
-    if (header->uncompressed_size > MAX_SIZE) {
-        PyErr_SetString(PyExc_RuntimeError, "Uncompressed size too large (>1GB)");
-        return -1;
+static PyArray_Descr* validate_header(const CacheHeader* header) {
+  if (header->uncompressed_size > MAX_SIZE) {
+    PyErr_SetString(PyExc_RuntimeError, "Uncompressed size too large (>1GB)");
+    return NULL;
+  }
+
+  if (header->uncompressed_size > INT_MAX) {
+    PyErr_SetString(PyExc_RuntimeError, "Uncompressed size too large for LZ4");
+    return NULL;
+  }
+
+  if (header->compressed_size > MAX_SIZE) {
+    PyErr_SetString(PyExc_RuntimeError, "Compressed size too large (>1GB)");
+    return NULL;
+  }
+
+  if (header->ndim > MAX_DIMS) {
+    PyErr_Format(PyExc_ValueError, "ndim %u exceeds MAX_DIMS %d", header->ndim, MAX_DIMS);
+    return NULL;
+  }
+
+  PyArray_Descr* descr = PyArray_DescrFromType((int)header->dtype);
+  if (!descr) {
+    PyErr_SetString(PyExc_RuntimeError, "Unsupported dtype");
+    return NULL;
+  }
+
+  npy_intp expected_size = (npy_intp)PyDataType_ELSIZE(descr);
+  for (uint32_t i = 0; i < header->ndim; ++i) {
+    if (header->shape[i] > 0 && (size_t)expected_size > SIZE_MAX / (size_t)header->shape[i]) {
+      PyErr_SetString(PyExc_RuntimeError, "Array size overflow");
+      Py_DECREF(descr);
+      return NULL;
     }
-    if (header->uncompressed_size > INT_MAX) {
-        PyErr_SetString(PyExc_RuntimeError, "Uncompressed size too large for LZ4");
-        return -1;
-    }
-    return 0;
+    expected_size *= header->shape[i];
+  }
+
+  if ((uint64_t)expected_size != header->uncompressed_size) {
+    PyErr_Format(PyExc_RuntimeError,
+                 "Size mismatch: expected %llu bytes, but uncompressed_size is %llu",
+                 (unsigned long long)expected_size,
+                 (unsigned long long)header->uncompressed_size);
+    Py_DECREF(descr);
+    return NULL;
+  }
+
+  return descr;
 }
 
 static PyObject* header_to_dict(const CacheHeader* header) {
-    PyObject* dict = PyDict_New();
-    if (!dict) return NULL;
-    
-    PyDict_SetItemString(dict, "magic", PyLong_FromUnsignedLong(header->magic));
-    PyDict_SetItemString(dict, "version", PyLong_FromUnsignedLong(header->version));
-    PyDict_SetItemString(dict, "ndim", PyLong_FromUnsignedLong(header->ndim));
-    PyDict_SetItemString(dict, "dtype", PyLong_FromUnsignedLong(header->dtype));
-    PyDict_SetItemString(dict, "uncompressed_size", PyLong_FromUnsignedLongLong(header->uncompressed_size));
-    PyDict_SetItemString(dict, "compressed_size", PyLong_FromUnsignedLongLong(header->compressed_size));
-    
-    PyObject* shape_tuple = shape_to_tuple(header);
-    if (!shape_tuple) {
-        Py_DECREF(dict);
-        return NULL;
-    }
-    PyDict_SetItemString(dict, "shape", shape_tuple);
-    Py_DECREF(shape_tuple);
-    
-    return (PyObject*)dict;
+  PyObject* dict = PyDict_New();
+  if (!dict) return NULL;
+  
+  PyDict_SetItemString(dict, "magic", PyLong_FromUnsignedLong(header->magic));
+  PyDict_SetItemString(dict, "version", PyLong_FromUnsignedLong(header->version));
+  PyDict_SetItemString(dict, "ndim", PyLong_FromUnsignedLong(header->ndim));
+  PyDict_SetItemString(dict, "dtype", PyLong_FromUnsignedLong(header->dtype));
+  PyDict_SetItemString(dict, "uncompressed_size", PyLong_FromUnsignedLongLong(header->uncompressed_size));
+  PyDict_SetItemString(dict, "compressed_size", PyLong_FromUnsignedLongLong(header->compressed_size));
+  
+  PyObject* shape_tuple = shape_to_tuple(header);
+  if (!shape_tuple) {
+      Py_DECREF(dict);
+      return NULL;
+  }
+  PyDict_SetItemString(dict, "shape", shape_tuple);
+  Py_DECREF(shape_tuple);
+  
+  return (PyObject*)dict;
 }
 
 static PyObject* cache_save(PyObject* self, PyObject* args, PyObject* kwargs) {
@@ -316,37 +358,39 @@ static PyObject* cache_save(PyObject* self, PyObject* args, PyObject* kwargs) {
 static PyObject* cache_load(PyObject* self, PyObject* args) {
     const char* path = NULL;
     if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
-    
+
     CacheHeader header;
     void* compressed_data = NULL;
-    
-    if (read_cache_file(path, &header, &compressed_data) != 0) return NULL;
-    
-    if (validate_header_size(&header) != 0) {
+
+    if (read_cache_file(path, &header, &compressed_data) != 0)
+        return NULL;
+
+    PyArray_Descr* descr = validate_header(&header);
+    if (!descr) {
         free(compressed_data);
         return NULL;
     }
-    
+
+    PyArrayObject* arr = NULL;
+
     if (header.uncompressed_size == 0) {
+        arr = create_array_from_header(&header, descr, NULL, 1);
         free(compressed_data);
-        PyArray_Descr* descr = PyArray_DescrFromType((int)header.dtype);
-        if (!descr) {
-            PyErr_SetString(PyExc_RuntimeError, "Unsupported dtype");
+        if (!arr) {
+            Py_DECREF(descr);
             return NULL;
         }
-        npy_intp dims[MAX_DIMS];
-        for (int i = 0; i < (int)header.ndim; ++i)
-            dims[i] = (npy_intp)header.shape[i];
-        return (PyObject*)PyArray_Zeros((int)header.ndim, dims, descr, 0);
+        return (PyObject*)arr;
     }
-    
+
     void* decompressed_data = malloc(header.uncompressed_size);
     if (!decompressed_data) {
         PyErr_NoMemory();
+        Py_DECREF(descr);
         free(compressed_data);
         return NULL;
     }
-    
+
     int decompressed_size = LZ4_decompress_safe(
         (const char*)compressed_data,
         (char*)decompressed_data,
@@ -354,51 +398,55 @@ static PyObject* cache_load(PyObject* self, PyObject* args) {
         (int)header.uncompressed_size
     );
     free(compressed_data);
-    
+
     if (decompressed_size < 0) {
         PyErr_SetString(PyExc_RuntimeError, "LZ4 decompression failed");
         free(decompressed_data);
+        Py_DECREF(descr);
         return NULL;
     }
-    
+
     if ((uint64_t)decompressed_size != header.uncompressed_size) {
         PyErr_SetString(PyExc_RuntimeError, "Decompressed size mismatch");
         free(decompressed_data);
+        Py_DECREF(descr);
         return NULL;
     }
-    
-    PyArrayObject* arr = create_array_from_header(&header, decompressed_data);
+
+    arr = create_array_from_header(&header, descr, decompressed_data, 0);
     if (!arr) {
         free(decompressed_data);
+        Py_DECREF(descr);
         return NULL;
     }
-    
+
     return (PyObject*)arr;
 }
 
 static PyObject* inspect_header(PyObject* self, PyObject* args) {
-    const char* path = NULL;
-    if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
-    
-    FILE* f = fopen(path, "rb");
-    if (!f) {
-        PyErr_Format(PyExc_IOError, "Cannot open file for reading: %s", strerror(errno));
-        return NULL;
-    }
-    
-    CacheHeader header;
-    if (fread(&header, sizeof(CacheHeader), 1, f) != 1) {
-        PyErr_SetString(PyExc_IOError, "Failed to read header (file too short or corrupt)");
-        fclose(f);
-        return NULL;
-    }
-    
-    if (fclose(f) != 0) {
-        PyErr_Format(PyExc_OSError, "Failed to close file: %s", strerror(errno));
-        return NULL;
-    }
-    
-    return header_to_dict(&header);
+  const char* path = NULL;
+  if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
+
+  FILE* f = fopen(path, "rb");
+  if (!f) {
+    PyErr_Format(PyExc_IOError, "Cannot open file for reading: %s", strerror(errno));
+    return NULL;
+  }
+
+  CacheHeader header;
+  if (fread(&header, sizeof(CacheHeader), 1, f) != 1) {
+    PyErr_SetString(PyExc_IOError, "Failed to read header (file too short or corrupt)");
+    fclose(f);
+    return NULL;
+  }
+  fclose(f);
+
+  if (header.ndim > MAX_DIMS) {
+    PyErr_Format(PyExc_ValueError, "ndim %u exceeds MAX_DIMS %d", header.ndim, MAX_DIMS);
+    return NULL;
+  }
+
+  return header_to_dict(&header);
 }
 
 static PyMethodDef CacheMethods[] = {
