@@ -81,7 +81,7 @@ print("===========================")
 
 setup(
     name="numpy-cache",
-    version="0.1.2",
+    version="0.1.3",
     packages=["numpy_cache"],
     package_dir={"": "src"},
     ext_modules=[cache_module],

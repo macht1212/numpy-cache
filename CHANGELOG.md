@@ -1,5 +1,34 @@
 # Changelog
 
+# Changelog
+
+## [0.1.3] – 2026-08-22
+
+### Added
+- Extended header validation in `validate_header()` with checks for compressed size limits, ndim bounds, dtype support, and array size overflow protection.
+- Comprehensive size mismatch validation ensuring `uncompressed_size` matches the expected array size derived from dtype and shape.
+- Runtime warnings when `setvbuf()` buffer configuration fails during file read/write operations.
+
+### Changed
+- Fixed `#pragma pack` syntax by removing unnecessary semicolons for better compiler compatibility.
+- Refactored `validate_header_size()` into a more robust `validate_header()` function that returns the NumPy descriptor or NULL with error.
+- Simplified `create_array_from_header()` by adding an `empty` parameter to handle zero-size arrays more cleanly.
+- Improved error handling in `cache_load` by properly decrementing descriptor references on all error paths.
+- Added ndim validation to `inspect_header()` to prevent potential overflow issues with malformed headers.
+- Updated `cache_load` to use the new validation flow, ensuring descriptor is available before array creation.
+- Replaced manual zero-size array allocation with a unified `create_array_from_header()` call for consistency.
+
+### Fixed
+- Memory leak in `cache_load` where descriptor reference wasn't being decremented on certain error conditions.
+- Potential integer overflow when calculating expected array size by adding overflow checks during validation.
+- Missing ndim bounds checking in the `inspect_header()` function that could cause issues with corrupted files.
+
+### Deprecated
+- None.
+
+### Removed
+- None.
+
 ## [0.1.2] – 2026-08-22
 
 ### Added

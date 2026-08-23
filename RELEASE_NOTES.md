@@ -1,3 +1,69 @@
+# Release Notes – numpy-cache v0.1.3 🔒
+
+## Overview
+
+Version 0.1.3 is a **critical security and stability release** that addresses multiple Common Weakness Enumeration (CWE) vulnerabilities in the C extension module. This release focuses on memory safety, input validation, and denial-of-service protection when handling untrusted or corrupted cache files.
+
+**All users are strongly encouraged to upgrade**, especially in environments where cache files may originate from external or untrusted sources.
+
+---
+
+## Security Fixes
+
+### 🛡️ CWE-125 / CWE-787 – Out-of-Bounds Access (Fixed)
+
+**Issue:** The library lacked validation that `uncompressed_size` matched the actual array size calculated from dtype and shape dimensions. A malformed or corrupted cache file could specify mismatched sizes, leading to buffer over-reads during decompression or out-of-bounds writes when constructing NumPy arrays.
+
+**Resolution:** Array creation now only proceeds after a comprehensive size validation ensures:
+```c
+uncompressed_size == dtype_element_size × product(shape);
+```
+This guarantee prevents memory access outside allocated bounds.
+
+---
+
+### 🛡️ CWE-190 – Integer Overflow (Fixed)
+
+**Issue:** When calculating the expected array size, the multiplication of dtype size and shape dimensions could overflow a 64-bit unsigned integer. This could lead to undersized memory allocations and subsequent memory corruption.
+
+**Resolution:** Overflow checks have been added during size calculation. Each multiplication is guarded against `SIZE_MAX` overflow, and a descriptive error is raised if overflow is detected.
+
+---
+
+### 🛡️ CWE-400 – Uncontrolled Resource Consumption (DoS via ndim) (Fixed)
+
+**Issue:** Malicious or corrupted cache files could specify extremely large `ndim` values (e.g., 2³²), causing memory exhaustion or infinite loops when attempting to allocate tuples or arrays with excessive dimensions.
+
+**Resolution:** ndim validation has been added to **both** `cache_load()` and `inspect_header()` functions. If `ndim` exceeds `MAX_DIMS`, an error is raised before any resource allocation occurs.
+
+---
+
+## Reliability Improvements
+
+### Memory Management
+- Fixed memory leaks in `cache_load()` where NumPy descriptor references were not being decremented on multiple error paths.
+- Proper resource cleanup ensured when decompression or validation failures occur.
+
+### Error Handling
+- Unified header validation into a single `validate_header()` function, eliminating code duplication.
+- Enhanced error messages with specific details about mismatched sizes and overflow conditions.
+- Added runtime warnings when file buffer configuration fails, improving diagnostics without interrupting execution.
+
+### Compiler Compatibility
+- Fixed `#pragma pack` syntax by removing unnecessary semicolons, ensuring better compatibility across compilers.
+
+---
+
+## Impact Assessment
+
+| Vulnerability | Severity | Affected Versions | Fixed In |
+|---------------|----------|-------------------|----------|
+| CWE-125/787 (Out-of-Bounds) | High | ≤0.1.2 | 0.1.3 |
+| CWE-190 (Integer Overflow) | High | ≤0.1.2 | 0.1.3 |
+| CWE-400 (DoS via ndim) | Medium | ≤0.1.2 | 0.1.3 |
+
+---
+
 # Release Notes – numpy-cache v0.1.2 🚀
 
 ## Overview
