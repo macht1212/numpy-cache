@@ -24,25 +24,16 @@ There is a clear gap: no lightweight, specialised solution combines `np.save()` 
 - ✅ Multi‑dimensional – supports up to 8 dimensions
 - ✅ Contiguous arrays – automatically handles non‑contiguous slices
 - ✅ Empty arrays – properly saves and loads zero‑size arrays
-- ✅ Lightweight – no external dependencies beyond NumPy and LZ4
+- ✅ Windows support – builds with MSVC and handles Unicode paths
+- ✅ Lightweight – no external dependencies beyond NumPy (LZ4 is bundled)
 - ✅ Apache 2.0 License – free for commercial and personal use
   
 ## 📦 Installation
 #### System Dependencies
-First, install the LZ4 library:
-```bash
-# Ubuntu / Debian
-sudo apt-get install liblz4-dev
-
-# macOS (Homebrew)
-brew install lz4
-
-# Fedora / RHEL
-sudo dnf install lz4-devel
-
-# Arch Linux
-sudo pacman -S lz4
-```
+LZ4 is bundled with numpy-cache, so no separate LZ4 installation is required on
+Linux, macOS, or Windows. On Windows, source builds use the MSVC toolchain
+(install the "Desktop development with C++" workload from Visual Studio Build
+Tools if it is not already available).
 
 **Supported Python versions**: 3.12, 3.13, 3.14, 3.15
 
@@ -187,7 +178,8 @@ typedef struct {
 ```text
 numpy_cache/
 ├── csrc/
-│   └── cache_module.c      # C extension
+│   ├── cache_module.c      # C extension
+│   └── lz4/                # Bundled LZ4 sources
 ├── src/
 │   └── numpy_cache/
 │       ├── __init__.py     # Python wrapper
@@ -229,7 +221,6 @@ poetry run pytest tests/test_benchmarks.py -k "read" --benchmark-only
 - Multi‑threaded compression – parallelise LZ4 for even faster saving of huge arrays.
 - Asynchronous I/O – background saving without blocking the main thread.
 - Progress bar – visual feedback for very large arrays (via tqdm integration).
-- Windows support – ensure compatibility with MSVC and the Windows API.
 - Zstd backend – optional support for Zstandard compression (better ratio).
 - Memory mapping – load arrays directly from disk without full decompression (for streaming).
 

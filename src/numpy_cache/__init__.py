@@ -12,7 +12,7 @@ from ._cache import (
     save,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.1.3"
 
 __all__ = [
     "ACCELERATION_DEFAULT",

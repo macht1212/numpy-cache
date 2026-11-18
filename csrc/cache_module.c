@@ -5,15 +5,30 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <limits.h>
 #include <errno.h>
+
+#if defined(_WIN32)
+#  include <wchar.h>
+#endif
 
 #define CACHE_MAGIC               0x4C5A4E43
 #define CACHE_VERSION             1
 #define MAX_DIMS                  8
 #define MAX_SIZE                  1024ULL * 1024 * 1024
+/* NOTE: the bundled LZ4 headers already own the LZ4_ACCELERATION_* macro
+ * names, so they must not be (re)defined here without clearing them first. */
+#undef LZ4_ACCELERATION_DEFAULT
+#undef LZ4_ACCELERATION_MIN
+#undef LZ4_ACCELERATION_MAX
 #define LZ4_ACCELERATION_DEFAULT  4
 #define LZ4_ACCELERATION_MIN      1
 #define LZ4_ACCELERATION_MAX      16
+
+/* Python only added this public cast helper in 3.13. */
+#ifndef PyCFunction_CAST
+#  define PyCFunction_CAST(func) ((PyCFunction)(void (*)(void))(func))
+#endif
 
 #pragma pack(push, 1)
 typedef struct {
@@ -26,6 +41,53 @@ typedef struct {
   uint32_t dtype;
 } CacheHeader;
 #pragma pack(pop)
+
+/*
+ * Open a Python filesystem path.
+ *
+ * The path arrives as bytes encoded with Python's filesystem encoding.  On
+ * Windows the narrow fopen() uses the active ANSI code page, so non-ASCII
+ * paths must go through _wfopen() with a UTF-16 path instead.
+ */
+static FILE* cache_fopen(PyObject* path, const char* mode) {
+#if defined(_WIN32)
+  PyObject* unicode_path = PyUnicode_DecodeFSDefaultAndSize(
+      PyBytes_AS_STRING(path), PyBytes_GET_SIZE(path));
+  if (!unicode_path) {
+    return NULL;
+  }
+
+  wchar_t* wide_path = PyUnicode_AsWideCharString(unicode_path, NULL);
+  Py_DECREF(unicode_path);
+  if (!wide_path) {
+    return NULL;
+  }
+
+  wchar_t wide_mode[4];
+  size_t mode_len = strlen(mode);
+  if (mode_len >= sizeof(wide_mode) / sizeof(wide_mode[0])) {
+    PyMem_Free(wide_path);
+    PyErr_SetString(PyExc_ValueError, "Invalid file mode");
+    return NULL;
+  }
+  for (size_t i = 0; i <= mode_len; ++i) {
+    wide_mode[i] = (wchar_t)(unsigned char)mode[i];
+  }
+
+  FILE* file = _wfopen(wide_path, wide_mode);
+  PyMem_Free(wide_path);
+  return file;
+#else
+  return fopen(PyBytes_AS_STRING(path), mode);
+#endif
+}
+
+static void set_open_error(const char* action) {
+  if (!PyErr_Occurred()) {
+    PyErr_Format(PyExc_IOError, "Cannot open file for %s: %s",
+                 action, strerror(errno));
+  }
+}
 
 static PyArrayObject* ensure_contiguous(PyObject* obj) {
   if (!PyArray_Check(obj)) {
@@ -45,10 +107,10 @@ static PyArrayObject* ensure_contiguous(PyObject* obj) {
   return copy;
 }
 
-static int write_cache_file(const char* path, const CacheHeader* header, const void* compressed_data) {
-  FILE* f = fopen(path, "wb");
+static int write_cache_file(PyObject* path, const CacheHeader* header, const void* compressed_data) {
+  FILE* f = cache_fopen(path, "wb");
   if (!f) {
-    PyErr_Format(PyExc_IOError, "Cannot open file for writing: %s", strerror(errno));
+    set_open_error("writing");
     return -1;
   }
   
@@ -90,10 +152,10 @@ static int write_cache_file(const char* path, const CacheHeader* header, const v
   return 0;
 }
 
-static int read_cache_file(const char* path, CacheHeader* header, void** compressed_data) {
-  FILE* f = fopen(path, "rb");
+static int read_cache_file(PyObject* path, CacheHeader* header, void** compressed_data) {
+  FILE* f = cache_fopen(path, "rb");
   if (!f) {
-    PyErr_Format(PyExc_IOError, "Cannot open file for reading: %s", strerror(errno));
+    set_open_error("reading");
     return -1;
   }
 
@@ -119,18 +181,21 @@ static int read_cache_file(const char* path, CacheHeader* header, void** compres
     return -1;
   }
 
-  *compressed_data = malloc(header->compressed_size);
-  if (!*compressed_data) {
-    PyErr_NoMemory();
-    fclose(f);
-    return -1;
-  }
+  *compressed_data = NULL;
 
   if (header->compressed_size > 0) {
-    size_t read = fread(*compressed_data, 1, header->compressed_size, f);
-    if (read != header->compressed_size) {
+    *compressed_data = malloc((size_t)header->compressed_size);
+    if (!*compressed_data) {
+      PyErr_NoMemory();
+      fclose(f);
+      return -1;
+    }
+
+    size_t read = fread(*compressed_data, 1, (size_t)header->compressed_size, f);
+    if (read != (size_t)header->compressed_size) {
       PyErr_SetString(PyExc_IOError, "Failed to read compressed data");
       free(*compressed_data);
+      *compressed_data = NULL;
       fclose(f);
       return -1;
     }
@@ -139,6 +204,7 @@ static int read_cache_file(const char* path, CacheHeader* header, void** compres
   if (fclose(f) != 0) {
     PyErr_Format(PyExc_OSError, "Failed to close file: %s", strerror(errno));
     free(*compressed_data);
+    *compressed_data = NULL;
     return -1;
   }
   return 0;
@@ -261,12 +327,18 @@ static PyObject* header_to_dict(const CacheHeader* header) {
 }
 
 static PyObject* cache_save(PyObject* self, PyObject* args, PyObject* kwargs) {
+  (void)self;
   PyObject* obj = NULL;
-  const char* path = NULL;
+  PyObject* path_obj = NULL;
+  PyObject* path = NULL;
+  PyArrayObject* arr = NULL;
+  void* compressed_data = NULL;
   int acceleration = LZ4_ACCELERATION_DEFAULT;
+  int result = -1;
 
   static char* kwlist[] = {"array", "path", "acceleration", NULL};
-  if (!PyArg_ParseTupleAndKeywords(args, kwargs, "Os|i", kwlist, &obj, &path, &acceleration))
+  if (!PyArg_ParseTupleAndKeywords(args, kwargs, "OO|i", kwlist,
+                                   &obj, &path_obj, &acceleration))
     return NULL;
 
   if (acceleration < LZ4_ACCELERATION_MIN || acceleration > LZ4_ACCELERATION_MAX) {
@@ -277,14 +349,15 @@ static PyObject* cache_save(PyObject* self, PyObject* args, PyObject* kwargs) {
     return NULL;
   }
 
-  PyArrayObject* arr = ensure_contiguous(obj);
-  if (!arr) return NULL;
+  if (!PyUnicode_FSConverter(path_obj, &path)) return NULL;
+
+  arr = ensure_contiguous(obj);
+  if (!arr) goto done;
 
   npy_intp ndim = PyArray_NDIM(arr);
   if (ndim > MAX_DIMS) {
     PyErr_Format(PyExc_ValueError, "Array has %d dimensions, max supported is %d", (int)ndim, MAX_DIMS);
-    Py_DECREF(arr);
-    return NULL;
+    goto done;
   }
 
   npy_intp* shape = PyArray_DIMS(arr);
@@ -294,8 +367,7 @@ static PyObject* cache_save(PyObject* self, PyObject* args, PyObject* kwargs) {
 
   if (total_size > INT_MAX) {
     PyErr_SetString(PyExc_ValueError, "Array too large for LZ4 compression (max 1GB)");
-    Py_DECREF(arr);
-    return NULL;
+    goto done;
   }
 
   CacheHeader header;
@@ -309,86 +381,78 @@ static PyObject* cache_save(PyObject* self, PyObject* args, PyObject* kwargs) {
 
   if (total_size == 0) {
     header.compressed_size = 0;
-    int res = write_cache_file(path, &header, NULL);
-    Py_DECREF(arr);
-    if (res != 0) return NULL;
-    Py_RETURN_NONE;
+    result = write_cache_file(path, &header, NULL);
+    goto done;
   }
 
   int max_compressed_size = LZ4_compressBound((int)total_size);
   if (max_compressed_size <= 0) {
     PyErr_SetString(PyExc_RuntimeError, "Invalid LZ4 compression bound");
-    Py_DECREF(arr);
-    return NULL;
+    goto done;
   }
 
-  void* compressed_data = malloc(max_compressed_size);
+  compressed_data = malloc((size_t)max_compressed_size);
   if (!compressed_data) {
     PyErr_NoMemory();
-    Py_DECREF(arr);
-    return NULL;
+    goto done;
   }
 
   int compressed_size = LZ4_compress_fast((const char*)data, (char*)compressed_data,
                                           (int)total_size, max_compressed_size, acceleration);
   if (compressed_size <= 0) {
     PyErr_SetString(PyExc_RuntimeError, "LZ4 compression failed");
-    free(compressed_data);
-    Py_DECREF(arr);
-    return NULL;
+    goto done;
   }
 
   if (compressed_size > max_compressed_size) {
     PyErr_SetString(PyExc_RuntimeError, "LZ4 compressed size exceeds bound");
-    free(compressed_data);
-    Py_DECREF(arr);
-    return NULL;
+    goto done;
   }
 
   header.compressed_size = (uint64_t)compressed_size;
+  result = write_cache_file(path, &header, compressed_data);
 
-  int res = write_cache_file(path, &header, compressed_data);
+done:
   free(compressed_data);
-  Py_DECREF(arr);
-
-  if (res != 0) return NULL;
+  Py_XDECREF(arr);
+  Py_XDECREF(path);
+  if (result != 0) return NULL;
   Py_RETURN_NONE;
 }
 
 static PyObject* cache_load(PyObject* self, PyObject* args) {
-    const char* path = NULL;
-    if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
+    (void)self;
+    PyObject* path = NULL;
+    if (!PyArg_ParseTuple(args, "O&", PyUnicode_FSConverter, &path))
+        return NULL;
 
     CacheHeader header;
     void* compressed_data = NULL;
+    void* decompressed_data = NULL;
+    PyArray_Descr* descr = NULL;
+    PyArrayObject* arr = NULL;
+    int result = -1;
 
     if (read_cache_file(path, &header, &compressed_data) != 0)
-        return NULL;
+        goto done;
 
-    PyArray_Descr* descr = validate_header(&header);
-    if (!descr) {
-        free(compressed_data);
-        return NULL;
-    }
-
-    PyArrayObject* arr = NULL;
+    descr = validate_header(&header);
+    if (!descr)
+        goto done;
 
     if (header.uncompressed_size == 0) {
         arr = create_array_from_header(&header, descr, NULL, 1);
-        free(compressed_data);
-        if (!arr) {
-            Py_DECREF(descr);
-            return NULL;
-        }
-        return (PyObject*)arr;
+        descr = NULL;  /* PyArray_NewFromDescr steals the reference */
+        if (!arr)
+            goto done;
+        result = 0;
+        goto done;
     }
 
-    void* decompressed_data = malloc(header.uncompressed_size);
+    decompressed_data = malloc((size_t)header.uncompressed_size);
     if (!decompressed_data) {
         PyErr_NoMemory();
-        Py_DECREF(descr);
-        free(compressed_data);
-        return NULL;
+        goto done;
     }
 
     int decompressed_size = LZ4_decompress_safe(
@@ -397,39 +461,47 @@ static PyObject* cache_load(PyObject* self, PyObject* args) {
         (int)header.compressed_size,
         (int)header.uncompressed_size
     );
-    free(compressed_data);
 
     if (decompressed_size < 0) {
         PyErr_SetString(PyExc_RuntimeError, "LZ4 decompression failed");
-        free(decompressed_data);
-        Py_DECREF(descr);
-        return NULL;
+        goto done;
     }
 
     if ((uint64_t)decompressed_size != header.uncompressed_size) {
         PyErr_SetString(PyExc_RuntimeError, "Decompressed size mismatch");
-        free(decompressed_data);
-        Py_DECREF(descr);
-        return NULL;
+        goto done;
     }
 
     arr = create_array_from_header(&header, descr, decompressed_data, 0);
-    if (!arr) {
-        free(decompressed_data);
-        Py_DECREF(descr);
-        return NULL;
-    }
+    descr = NULL;  /* PyArray_NewFromDescr steals the reference */
+    if (!arr)
+        goto done;
 
+    decompressed_data = NULL;  /* array owns the buffer from now on */
+    result = 0;
+
+done:
+    free(compressed_data);
+    if (result != 0) {
+        free(decompressed_data);
+        Py_XDECREF(descr);
+    }
+    Py_XDECREF(path);
+    if (result != 0)
+        return NULL;
     return (PyObject*)arr;
 }
 
 static PyObject* inspect_header(PyObject* self, PyObject* args) {
-  const char* path = NULL;
-  if (!PyArg_ParseTuple(args, "s", &path)) return NULL;
+  (void)self;
+  PyObject* path = NULL;
+  if (!PyArg_ParseTuple(args, "O&", PyUnicode_FSConverter, &path))
+    return NULL;
 
-  FILE* f = fopen(path, "rb");
+  FILE* f = cache_fopen(path, "rb");
   if (!f) {
-    PyErr_Format(PyExc_IOError, "Cannot open file for reading: %s", strerror(errno));
+    set_open_error("reading");
+    Py_DECREF(path);
     return NULL;
   }
 
@@ -437,20 +509,24 @@ static PyObject* inspect_header(PyObject* self, PyObject* args) {
   if (fread(&header, sizeof(CacheHeader), 1, f) != 1) {
     PyErr_SetString(PyExc_IOError, "Failed to read header (file too short or corrupt)");
     fclose(f);
+    Py_DECREF(path);
     return NULL;
   }
   fclose(f);
 
   if (header.ndim > MAX_DIMS) {
     PyErr_Format(PyExc_ValueError, "ndim %u exceeds MAX_DIMS %d", header.ndim, MAX_DIMS);
+    Py_DECREF(path);
     return NULL;
   }
 
-  return header_to_dict(&header);
+  PyObject* result = header_to_dict(&header);
+  Py_DECREF(path);
+  return result;
 }
 
 static PyMethodDef CacheMethods[] = {
-  {"save", (PyCFunction)cache_save, METH_VARARGS | METH_KEYWORDS, 
+  {"save", PyCFunction_CAST(cache_save), METH_VARARGS | METH_KEYWORDS,
     "Save a NumPy array with LZ4 compression.\n"
     "Parameters:\n"
     "  array : numpy.ndarray\n"
@@ -485,7 +561,11 @@ static struct PyModuleDef cachemodule = {
   "High-performance cache for NumPy arrays using LZ4 compression.\n"
   "Only little-endian systems are supported.",
   -1,
-  CacheMethods
+  CacheMethods,
+  NULL,
+  NULL,
+  NULL,
+  NULL
 };
 
 PyMODINIT_FUNC PyInit__cache(void) {
@@ -496,7 +576,7 @@ PyMODINIT_FUNC PyInit__cache(void) {
   PyModule_AddIntConstant(module, "MAX_DIMS", MAX_DIMS);
   PyModule_AddIntConstant(module, "VERSION", CACHE_VERSION);
   PyModule_AddStringConstant(module, "MAGIC", "LZNC");
-  PyModule_AddIntConstant(module, "MAX_SIZE", MAX_SIZE);
+  PyModule_AddIntConstant(module, "MAX_SIZE", (long)MAX_SIZE);
 
   PyModule_AddIntConstant(module, "ACCELERATION_MIN", LZ4_ACCELERATION_MIN);
   PyModule_AddIntConstant(module, "ACCELERATION_MAX", LZ4_ACCELERATION_MAX);

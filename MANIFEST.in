@@ -1,0 +1,4 @@
+include LICENSE
+include README.md
+recursive-include csrc *.c *.h
+recursive-include csrc/lz4 LICENSE README.md

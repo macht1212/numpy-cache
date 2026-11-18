@@ -132,9 +132,9 @@ def test_exceed_max_dims(temp_file):
     with pytest.raises(ValueError, match="max supported is"):
         save(arr, temp_file)
 
-def test_load_nonexistent_file():
+def test_load_nonexistent_file(tmp_path):
     with pytest.raises(IOError, match="Cannot open file for reading"):
-        load("/non/existent/path.npc")
+        load(tmp_path / "missing-directory" / "path.npc")
 
 
 def test_load_corrupted_file(temp_file):
@@ -167,10 +167,12 @@ def test_save_non_array(temp_file):
         save("not an array", temp_file)
 
 
-def test_save_to_readonly_path():
+def test_save_to_readonly_path(tmp_path):
     arr = np.zeros((10,), dtype=np.float32)
+    parent = tmp_path / "not-a-directory"
+    parent.write_text("regular file")
     with pytest.raises(IOError, match="Cannot open file for writing"):
-        save(arr, "/dev/null/file_that_cannot_be_created")  # путь недоступен
+        save(arr, parent / "file_that_cannot_be_created")
 
 def test_module_constants():
     assert MAX_DIMS == 8
@@ -333,9 +335,9 @@ def test_inspect_non_contiguous():
             os.remove(path)
 
 
-def test_inspect_nonexistent_file():
+def test_inspect_nonexistent_file(tmp_path):
     with pytest.raises(IOError, match="Cannot open file for reading"):
-        inspect("/nonexistent/file/path.npc")
+        inspect(tmp_path / "missing-directory" / "path.npc")
 
 
 def test_inspect_invalid_file():
@@ -391,6 +393,17 @@ def test_inspect_very_large_ndim():
     finally:
         if os.path.exists(path):
             os.remove(path)
+
+
+def test_unicode_path(tmp_path):
+    arr = np.arange(12, dtype=np.float32).reshape(3, 4)
+    path = tmp_path / "\u4e2d\u6587-\u0442\u0435\u0441\u0442.npc"
+
+    save(arr, path)
+    loaded = load(path)
+
+    np.testing.assert_array_equal(arr, loaded)
+    assert inspect(path)["shape"] == (3, 4)
 
 
 def test_inspect_acceleration_parameter():
