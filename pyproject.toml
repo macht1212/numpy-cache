@@ -6,6 +6,7 @@ authors = [
     {name = "@macht1212", email = "nasimov.alexander@gmail.com"}
 ]
 license = "Apache-2.0"
+license-files = ["LICENSE", "csrc/lz4/LICENSE"]
 readme = "README.md"
 requires-python = ">=3.12,<4.0.0"
 keywords = ["numpy", "cache", "compression", "lz4"]
@@ -17,11 +18,16 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
 ]
 dependencies = [
     "numpy>=2.5.2,<3.0.0",
     "click (>=8.4.2,<9.0.0)",
 ]
+
+[project.scripts]
+numpy-cache = "numpy_cache.__main__:cli"
 
 [project.urls]
 Repository = "https://github.com/macht1212/numpy-cache"
@@ -36,12 +42,9 @@ dev = [
 ]
 
 [build-system]
-requires = ["setuptools>=61.0", "numpy>=1.20.0", "wheel"]
+requires = ["setuptools>=77.0.0", "numpy>=1.20.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["numpy_cache*"]
-
-[tool.poetry.scripts]
-numpy-cache = "numpy_cache.__main__:cli"

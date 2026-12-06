@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- Windows support: the extension now builds with MSVC and works with Unicode and path-like file paths.
+- Bundled LZ4 sources, removing the need for a system `liblz4` installation on any platform.
+- Windows and macOS jobs in the CI test matrix.
+
+### Changed
+- The build now uses MSVC-appropriate optimization flags (`/O2`) on Windows and no longer searches the filesystem for LZ4 headers.
+- The `numpy-cache` console script is declared through the standard `[project.scripts]` table.
+
+### Fixed
+- Cross-platform test helpers no longer rely on Unix-specific paths such as `/dev/null`.
+- Reference handling in `load()` when NumPy steals the descriptor.
+
 ## [0.1.3] – 2026-08-22
 
 ### Added
